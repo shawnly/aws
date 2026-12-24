@@ -1,0 +1,41 @@
+Set up once per terminal:
+export AWS_REGION=us-east-1
+ENV=test                      # your env name, e.g. dev
+CLUSTER=dss-$ENV-eks
+APP_COUNT=2
+ADMIN_ID=$(aws cloudformation describe-stacks --stack-name dss-$ENV-infra \
+  --query "Stacks[0].Outputs[?OutputKey=='AdminInstanceId'].OutputValue" --output text)
+
+Shut down (stops the EC2 cost; disks and database data are kept):
+
+aws eks update-nodegroup-config --cluster-name $CLUSTER --nodegroup-name dss-$ENV-app \
+  --scaling-config minSize=0,desiredSize=0,maxSize=$APP_COUNT
+for z in 1a 1b 1c; do
+  aws eks update-nodegroup-config --cluster-name $CLUSTER --nodegroup-name dss-$ENV-db-$z \
+    --scaling-config minSize=0,desiredSize=0,maxSize=1
+done
+aws ec2 stop-instances --instance-ids $ADMIN_ID
+
+Start up (the DSS is ready about 10 minutes later):
+
+aws ec2 start-instances --instance-ids $ADMIN_ID
+aws eks update-nodegroup-config --cluster-name $CLUSTER --nodegroup-name dss-$ENV-app \
+  --scaling-config minSize=$APP_COUNT,desiredSize=$APP_COUNT,maxSize=$APP_COUNT
+for z in 1a 1b 1c; do
+  aws eks update-nodegroup-config --cluster-name $CLUSTER --nodegroup-name dss-$ENV-db-$z \
+    --scaling-config minSize=1,desiredSize=1,maxSize=1
+done
+
+Check the status:
+
+for ng in app db-1a db-1b db-1c; do
+  echo -n "dss-$ENV-$ng: "; aws eks describe-nodegroup --cluster-name $CLUSTER --nodegroup-name dss-$ENV-$ng \
+    --query 'nodegroup.[status,scalingConfig.desiredSize]' --output text
+done
+
+Each node group shows UPDATING for a few minutes, then ACTIVE. Once they're active after a start, run the health check on the admin EC2: kubectl get pods, then curl https://<domain>/healthy.
+
+Stopping only the DSS, with the servers still running: on the admin EC2, kubectl scale deployment/dss-core-service --replicas=0 stops it, and --replicas=3 starts it again. This takes the DSS offline in seconds without touching the database, but it saves no money. Use it when you want the DSS down for testing, not for cost.
+
+Your AWS user needs permission for eks:UpdateNodegroupConfig, eks:DescribeNodegroup, ec2:StopInstances and ec2:StartInstances.
+
