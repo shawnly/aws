@@ -1,0 +1,197 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Optional office-hours schedule for a DSS environment (separate stack).
+  Scales the EKS node groups to 0 in the evening and back up in the morning,
+  and stops/starts the admin EC2. Uses EventBridge Scheduler calling the AWS
+  APIs directly (no Lambda). Delete this stack to remove the schedule.
+
+Parameters:
+  EnvName:
+    Type: String
+    AllowedPattern: "[a-z0-9]+"
+    Description: Same EnvName as the infrastructure stack (dss-<env>-...).
+  AppNodeCount:
+    Type: Number
+    Default: 2
+    Description: Same AppNodeCount as the infrastructure stack; restored every morning.
+  AdminInstanceId:
+    Type: String
+    Default: ""
+    Description: Admin EC2 instance ID to stop/start. Leave empty to keep it always on.
+  ScheduleTimezone:
+    Type: String
+    Default: America/Los_Angeles
+  ScaleUpCron:
+    Type: String
+    Default: cron(0 7 ? * MON-FRI *)
+    Description: When to start. EventBridge cron, in ScheduleTimezone.
+  ScaleDownCron:
+    Type: String
+    Default: cron(0 19 ? * MON-FRI *)
+    Description: When to stop. EventBridge cron, in ScheduleTimezone.
+  ScheduleState:
+    Type: String
+    AllowedValues: [ENABLED, DISABLED]
+    Default: ENABLED
+    Description: DISABLED pauses the schedule without deleting the stack.
+
+Conditions:
+  HasAdmin: !Not [!Equals [!Ref AdminInstanceId, ""]]
+
+Resources:
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub dss-${EnvName}-scheduler-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: dss-scheduler
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: eks:UpdateNodegroupConfig
+                Resource: !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/dss-${EnvName}-eks/dss-${EnvName}-*/*
+              - !If
+                - HasAdmin
+                - Effect: Allow
+                  Action: [ec2:StartInstances, ec2:StopInstances]
+                  Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${AdminInstanceId}
+                - !Ref AWS::NoValue
+
+  # ---------- Evening: everything to 0 ----------
+  DownApp:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub dss-${EnvName}-down-app
+      ScheduleExpression: !Ref ScaleDownCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:updateNodegroupConfig
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ClusterName":"dss-${EnvName}-eks","NodegroupName":"dss-${EnvName}-app","ScalingConfig":{"MinSize":0,"DesiredSize":0,"MaxSize":${AppNodeCount}}}'
+  DownDbA:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub dss-${EnvName}-down-db-1a
+      ScheduleExpression: !Ref ScaleDownCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:updateNodegroupConfig
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ClusterName":"dss-${EnvName}-eks","NodegroupName":"dss-${EnvName}-db-1a","ScalingConfig":{"MinSize":0,"DesiredSize":0,"MaxSize":1}}'
+  DownDbB:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub dss-${EnvName}-down-db-1b
+      ScheduleExpression: !Ref ScaleDownCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:updateNodegroupConfig
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ClusterName":"dss-${EnvName}-eks","NodegroupName":"dss-${EnvName}-db-1b","ScalingConfig":{"MinSize":0,"DesiredSize":0,"MaxSize":1}}'
+  DownDbC:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub dss-${EnvName}-down-db-1c
+      ScheduleExpression: !Ref ScaleDownCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:updateNodegroupConfig
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ClusterName":"dss-${EnvName}-eks","NodegroupName":"dss-${EnvName}-db-1c","ScalingConfig":{"MinSize":0,"DesiredSize":0,"MaxSize":1}}'
+  DownAdmin:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasAdmin
+    Properties:
+      Name: !Sub dss-${EnvName}-down-admin
+      ScheduleExpression: !Ref ScaleDownCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ec2:stopInstances
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"InstanceIds":["${AdminInstanceId}"]}'
+
+  # ---------- Morning: back to normal size ----------
+  UpApp:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub dss-${EnvName}-up-app
+      ScheduleExpression: !Ref ScaleUpCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:updateNodegroupConfig
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ClusterName":"dss-${EnvName}-eks","NodegroupName":"dss-${EnvName}-app","ScalingConfig":{"MinSize":${AppNodeCount},"DesiredSize":${AppNodeCount},"MaxSize":${AppNodeCount}}}'
+  UpDbA:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub dss-${EnvName}-up-db-1a
+      ScheduleExpression: !Ref ScaleUpCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:updateNodegroupConfig
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ClusterName":"dss-${EnvName}-eks","NodegroupName":"dss-${EnvName}-db-1a","ScalingConfig":{"MinSize":1,"DesiredSize":1,"MaxSize":1}}'
+  UpDbB:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub dss-${EnvName}-up-db-1b
+      ScheduleExpression: !Ref ScaleUpCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:updateNodegroupConfig
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ClusterName":"dss-${EnvName}-eks","NodegroupName":"dss-${EnvName}-db-1b","ScalingConfig":{"MinSize":1,"DesiredSize":1,"MaxSize":1}}'
+  UpDbC:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub dss-${EnvName}-up-db-1c
+      ScheduleExpression: !Ref ScaleUpCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:updateNodegroupConfig
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ClusterName":"dss-${EnvName}-eks","NodegroupName":"dss-${EnvName}-db-1c","ScalingConfig":{"MinSize":1,"DesiredSize":1,"MaxSize":1}}'
+  UpAdmin:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasAdmin
+    Properties:
+      Name: !Sub dss-${EnvName}-up-admin
+      ScheduleExpression: !Ref ScaleUpCron
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      State: !Ref ScheduleState
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ec2:startInstances
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"InstanceIds":["${AdminInstanceId}"]}'
+
+Outputs:
+  SchedulerRoleArn:
+    Value: !GetAtt SchedulerRole.Arn
